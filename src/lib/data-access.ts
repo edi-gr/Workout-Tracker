@@ -30,16 +30,21 @@ async function getSupabase() {
   return mod.supabase
 }
 
+let _exercisesPushed = false
+
 async function pushExercisesToSupabase(): Promise<void> {
+  if (_exercisesPushed) return
   const supabase = await getSupabase()
   if (!supabase) return
   const db = getDb()
-  const unsynced = await db.exercises.filter((e) => !e.synced).toArray()
-  if (unsynced.length === 0) return
+
+  const all = await db.exercises.toArray()
+  if (all.length === 0) return
 
   const BATCH = 50
-  for (let i = 0; i < unsynced.length; i += BATCH) {
-    const batch = unsynced.slice(i, i + BATCH)
+  let allOk = true
+  for (let i = 0; i < all.length; i += BATCH) {
+    const batch = all.slice(i, i + BATCH)
     const { error } = await supabase.from('exercises').upsert(
       batch.map((e) => ({
         id: e.id, name: e.name, category: e.category, type: e.type,
@@ -48,11 +53,16 @@ async function pushExercisesToSupabase(): Promise<void> {
         is_custom: e.is_custom, created_at: e.created_at,
       }))
     )
-    if (!error) {
-      await db.exercises.where('id').anyOf(batch.map((e) => e.id)).modify({ synced: true })
-    } else {
+    if (error) {
       console.error('Exercise push error:', error)
+      allOk = false
+      break
     }
+  }
+
+  if (allOk) {
+    _exercisesPushed = true
+    await db.exercises.toCollection().modify({ synced: true })
   }
 }
 
@@ -462,27 +472,116 @@ export async function updateWorkout(
   pushWorkoutToSupabase(workoutId).catch(() => {})
 }
 
-// Push all unsynced workouts to Supabase
-export async function syncAllToSupabase(): Promise<{ pushed: number; pulled: number; errors: number }> {
+export async function syncAllToSupabase(): Promise<{ pushed: number; pulled: number; errors: number; detail: string }> {
   const supabase = await getSupabase()
-  if (!supabase) return { pushed: 0, pulled: 0, errors: 0 }
+  if (!supabase) return { pushed: 0, pulled: 0, errors: 0, detail: 'Supabase not configured — check env vars' }
   const db = getDb()
+  const logs: string[] = []
   let pushed = 0
   let errors = 0
 
-  await pushExercisesToSupabase()
-
-  const unsyncedWorkouts = await db.workouts.filter((w) => !w.synced).toArray()
-  for (const w of unsyncedWorkouts) {
-    try {
-      await pushWorkoutToSupabase(w.id)
-      pushed++
-    } catch {
+  // 1) Push ALL exercises (not just unsynced — force push)
+  const allExercises = await db.exercises.toArray()
+  logs.push(`Local exercises: ${allExercises.length}`)
+  const BATCH = 50
+  for (let i = 0; i < allExercises.length; i += BATCH) {
+    const batch = allExercises.slice(i, i + BATCH)
+    const { error } = await supabase.from('exercises').upsert(
+      batch.map((e) => ({
+        id: e.id, name: e.name, category: e.category, type: e.type,
+        primary_muscle: e.primary_muscle,
+        secondary_muscles: JSON.parse(e.secondary_muscles),
+        is_custom: e.is_custom, created_at: e.created_at,
+      }))
+    )
+    if (error) {
+      logs.push(`Exercise batch ${i} error: ${error.message}`)
       errors++
     }
   }
+  if (errors === 0 && allExercises.length > 0) {
+    logs.push(`Pushed ${allExercises.length} exercises`)
+    _exercisesPushed = true
+  }
 
-  // Pull anything remote that we don't have locally
+  // 2) Push ALL workouts (force push regardless of synced flag)
+  const allWorkouts = await db.workouts.toArray()
+  logs.push(`Local workouts: ${allWorkouts.length}`)
+
+  for (const w of allWorkouts) {
+    const { error: wErr } = await supabase.from('workouts').upsert({
+      id: w.id, date: w.date, start_time: w.start_time,
+      end_time: w.end_time, duration_seconds: w.duration_seconds,
+      notes: w.notes, body_weight_kg: w.body_weight_kg,
+      photo_url: w.photo_url, overall_effort: w.overall_effort,
+      created_at: w.created_at,
+    })
+    if (wErr) {
+      logs.push(`Workout ${w.id} error: ${wErr.message}`)
+      errors++
+      continue
+    }
+
+    const weRows = await db.workout_exercises.where('workout_id').equals(w.id).toArray()
+    if (weRows.length) {
+      const { error: weErr } = await supabase.from('workout_exercises').upsert(
+        weRows.map((we) => ({ id: we.id, workout_id: we.workout_id, exercise_id: we.exercise_id, order: we.order }))
+      )
+      if (weErr) {
+        logs.push(`workout_exercises for ${w.id} error: ${weErr.message}`)
+        errors++
+        continue
+      }
+    }
+
+    const weIds = weRows.map((we) => we.id)
+    if (weIds.length) {
+      const sets = await db.workout_sets.where('workout_exercise_id').anyOf(weIds).toArray()
+      if (sets.length) {
+        const { error: sErr } = await supabase.from('sets').upsert(
+          sets.map((s) => ({
+            id: s.id, workout_exercise_id: s.workout_exercise_id,
+            set_number: s.set_number, reps: s.reps, weight_kg: s.weight_kg,
+            effort: s.effort, is_completed: s.is_completed,
+          }))
+        )
+        if (sErr) {
+          logs.push(`sets for workout ${w.id} error: ${sErr.message}`)
+          errors++
+          continue
+        }
+      }
+      logs.push(`Workout ${w.date}: ${weRows.length} exercises, ${weIds.length ? 'sets OK' : 'no sets'}`)
+    }
+
+    await db.workouts.update(w.id, { synced: true })
+    pushed++
+  }
+
+  // 3) Push body measurements
+  const bm = await db.body_measurements.toArray()
+  if (bm.length) {
+    const { error } = await supabase.from('body_measurements').upsert(
+      bm.map((m) => ({ id: m.id, date: m.date, weight_kg: m.weight_kg, notes: m.notes, created_at: m.created_at }))
+    )
+    if (error) logs.push(`body_measurements error: ${error.message}`)
+    else logs.push(`Pushed ${bm.length} body measurements`)
+  }
+
+  // 4) Push personal records
+  const prs = await db.personal_records.toArray()
+  if (prs.length) {
+    const { error } = await supabase.from('personal_records').upsert(
+      prs.map((pr) => ({
+        id: pr.id, exercise_id: pr.exercise_id, record_type: pr.record_type,
+        value: pr.value, achieved_at: pr.achieved_at, workout_id: pr.workout_id,
+      }))
+    )
+    if (error) logs.push(`personal_records error: ${error.message}`)
+    else logs.push(`Pushed ${prs.length} PRs`)
+  }
+
+  // 5) Pull anything remote we don't have
   let pulled = 0
   try {
     const { data: remoteWorkouts } = await supabase.from('workouts').select('id')
@@ -498,7 +597,9 @@ export async function syncAllToSupabase(): Promise<{ pushed: number; pulled: num
     errors++
   }
 
-  return { pushed, pulled, errors }
+  const detail = logs.join('\n')
+  console.log('Sync result:', detail)
+  return { pushed, pulled, errors, detail }
 }
 
 export async function getWorkouts(): Promise<Workout[]> {

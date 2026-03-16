@@ -33,7 +33,7 @@ function StatCard({ icon, label, value, accent = 'text-primary' }: StatCardProps
 
 function SyncSection() {
   const [syncing, setSyncing] = useState(false)
-  const [result, setResult] = useState<{ pushed: number; pulled: number; errors: number } | null>(null)
+  const [result, setResult] = useState<{ pushed: number; pulled: number; errors: number; detail: string } | null>(null)
 
   async function handleSync() {
     setSyncing(true)
@@ -41,8 +41,8 @@ function SyncSection() {
     try {
       const r = await syncAllToSupabase()
       setResult(r)
-    } catch {
-      setResult({ pushed: 0, pulled: 0, errors: 1 })
+    } catch (err) {
+      setResult({ pushed: 0, pulled: 0, errors: 1, detail: String(err) })
     }
     setSyncing(false)
   }
@@ -66,17 +66,22 @@ function SyncSection() {
             </Button>
           </div>
           {result && (
-            <div className="rounded-lg bg-secondary/50 px-3 py-2 text-xs text-muted-foreground">
+            <div className="rounded-lg bg-secondary/50 px-3 py-2 text-xs space-y-1.5">
               {result.errors > 0 ? (
                 <span className="flex items-center gap-1.5 text-destructive">
                   <CloudOff className="h-3.5 w-3.5" />
-                  Sync had {result.errors} error(s). Check Supabase tables exist.
+                  {result.errors} error(s)
                 </span>
               ) : (
                 <span className="flex items-center gap-1.5 text-green-400">
                   <Cloud className="h-3.5 w-3.5" />
-                  Pushed {result.pushed}, pulled {result.pulled} workout(s).
+                  Pushed {result.pushed} workout(s), pulled {result.pulled}
                 </span>
+              )}
+              {result.detail && (
+                <pre className="text-[10px] text-muted-foreground whitespace-pre-wrap max-h-40 overflow-y-auto mt-1 font-mono">
+                  {result.detail}
+                </pre>
               )}
             </div>
           )}
