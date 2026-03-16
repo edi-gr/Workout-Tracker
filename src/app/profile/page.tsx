@@ -1,11 +1,11 @@
 'use client'
 
 import { useState, useEffect } from 'react'
-import { Flame, Calendar, Trophy, Dumbbell, Weight, Clock, Heart, Star, Plus } from 'lucide-react'
+import { Flame, Calendar, Trophy, Dumbbell, Weight, Clock, Heart, Star, Plus, RefreshCw, Cloud, CloudOff } from 'lucide-react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { getUserStats, getBodyMeasurements, saveBodyMeasurement, getLatestBodyWeight } from '@/lib/data-access'
+import { getUserStats, getBodyMeasurements, saveBodyMeasurement, getLatestBodyWeight, syncAllToSupabase } from '@/lib/data-access'
 import { useWorkoutStore } from '@/stores/workout-store'
 import { formatDuration, formatWeight } from '@/lib/utils'
 import type { UserStats, BodyMeasurement } from '@/lib/types'
@@ -28,6 +28,61 @@ function StatCard({ icon, label, value, accent = 'text-primary' }: StatCardProps
         </div>
       </CardContent>
     </Card>
+  )
+}
+
+function SyncSection() {
+  const [syncing, setSyncing] = useState(false)
+  const [result, setResult] = useState<{ pushed: number; pulled: number; errors: number } | null>(null)
+
+  async function handleSync() {
+    setSyncing(true)
+    setResult(null)
+    try {
+      const r = await syncAllToSupabase()
+      setResult(r)
+    } catch {
+      setResult({ pushed: 0, pulled: 0, errors: 1 })
+    }
+    setSyncing(false)
+  }
+
+  return (
+    <section className="space-y-3">
+      <h2 className="text-sm font-medium text-muted-foreground uppercase tracking-wider">Cloud Sync</h2>
+      <Card>
+        <CardContent className="p-4 space-y-3">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Cloud className="h-5 w-5 text-blue-500" />
+              <div>
+                <p className="text-sm font-medium">Supabase Sync</p>
+                <p className="text-xs text-muted-foreground">Sync data to view on other devices</p>
+              </div>
+            </div>
+            <Button onClick={handleSync} disabled={syncing} size="sm" variant="outline">
+              <RefreshCw className={`h-4 w-4 mr-1.5 ${syncing ? 'animate-spin' : ''}`} />
+              {syncing ? 'Syncing...' : 'Sync Now'}
+            </Button>
+          </div>
+          {result && (
+            <div className="rounded-lg bg-secondary/50 px-3 py-2 text-xs text-muted-foreground">
+              {result.errors > 0 ? (
+                <span className="flex items-center gap-1.5 text-destructive">
+                  <CloudOff className="h-3.5 w-3.5" />
+                  Sync had {result.errors} error(s). Check Supabase tables exist.
+                </span>
+              ) : (
+                <span className="flex items-center gap-1.5 text-green-400">
+                  <Cloud className="h-3.5 w-3.5" />
+                  Pushed {result.pushed}, pulled {result.pulled} workout(s).
+                </span>
+              )}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+    </section>
   )
 }
 
@@ -189,6 +244,9 @@ export default function ProfilePage() {
           </CardContent>
         </Card>
       </section>
+
+      {/* Cloud Sync */}
+      <SyncSection />
 
       {/* Settings */}
       <section className="space-y-3">

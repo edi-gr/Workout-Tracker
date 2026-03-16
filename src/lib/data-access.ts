@@ -24,10 +24,15 @@ function parseExercise(e: { id: string; name: string; category: string; type: st
   }
 }
 
+async function getSupabase() {
+  const mod = await import('@/lib/supabase/client')
+  if (!mod.isSupabaseConfigured()) return null
+  return mod.supabase
+}
+
 async function pushExercisesToSupabase(): Promise<void> {
-  const { isSupabaseConfigured } = await import('@/lib/supabase/client')
-  if (!isSupabaseConfigured()) return
-  const { supabase } = await import('@/lib/supabase/client')
+  const supabase = await getSupabase()
+  if (!supabase) return
   const db = getDb()
   const unsynced = await db.exercises.filter((e) => !e.synced).toArray()
   if (unsynced.length === 0) return
@@ -45,7 +50,141 @@ async function pushExercisesToSupabase(): Promise<void> {
     )
     if (!error) {
       await db.exercises.where('id').anyOf(batch.map((e) => e.id)).modify({ synced: true })
+    } else {
+      console.error('Exercise push error:', error)
     }
+  }
+}
+
+// Pull all workout data from Supabase into IndexedDB (for new devices)
+async function pullFromSupabase(): Promise<boolean> {
+  const supabase = await getSupabase()
+  if (!supabase) return false
+  const db = getDb()
+
+  try {
+    const { data: remoteWorkouts, error: wErr } = await supabase
+      .from('workouts').select('*').order('date', { ascending: false })
+    if (wErr || !remoteWorkouts || remoteWorkouts.length === 0) return false
+
+    const { data: remoteWe } = await supabase
+      .from('workout_exercises').select('*')
+    const { data: remoteSets } = await supabase
+      .from('sets').select('*')
+    const { data: remotePrs } = await supabase
+      .from('personal_records').select('*')
+    const { data: remoteBm } = await supabase
+      .from('body_measurements').select('*')
+    const { data: remoteRoutines } = await supabase
+      .from('routines').select('*')
+    const { data: remoteRe } = await supabase
+      .from('routine_exercises').select('*')
+
+    await db.transaction('rw',
+      [db.workouts, db.workout_exercises, db.workout_sets,
+       db.personal_records, db.body_measurements, db.routines, db.routine_exercises],
+      async () => {
+        if (remoteWorkouts?.length) {
+          const existingIds = new Set(await db.workouts.toCollection().primaryKeys())
+          const newWorkouts = remoteWorkouts.filter((w: Record<string, unknown>) => !existingIds.has(w.id as string))
+          if (newWorkouts.length) {
+            await db.workouts.bulkAdd(newWorkouts.map((w: Record<string, unknown>) => ({
+              id: w.id as string, date: w.date as string,
+              start_time: w.start_time as string, end_time: (w.end_time ?? undefined) as string | undefined,
+              duration_seconds: (w.duration_seconds ?? undefined) as number | undefined,
+              notes: (w.notes ?? undefined) as string | undefined,
+              body_weight_kg: (w.body_weight_kg ?? undefined) as number | undefined,
+              photo_url: (w.photo_url ?? undefined) as string | undefined,
+              overall_effort: (w.overall_effort ?? undefined) as number | undefined,
+              created_at: w.created_at as string, synced: true,
+            })))
+          }
+        }
+
+        if (remoteWe?.length) {
+          const existingIds = new Set(await db.workout_exercises.toCollection().primaryKeys())
+          const newWe = remoteWe.filter((we: Record<string, unknown>) => !existingIds.has(we.id as string))
+          if (newWe.length) {
+            await db.workout_exercises.bulkAdd(newWe.map((we: Record<string, unknown>) => ({
+              id: we.id as string, workout_id: we.workout_id as string,
+              exercise_id: we.exercise_id as string, order: (we.order ?? 0) as number, synced: true,
+            })))
+          }
+        }
+
+        if (remoteSets?.length) {
+          const existingIds = new Set(await db.workout_sets.toCollection().primaryKeys())
+          const newSets = remoteSets.filter((s: Record<string, unknown>) => !existingIds.has(s.id as string))
+          if (newSets.length) {
+            await db.workout_sets.bulkAdd(newSets.map((s: Record<string, unknown>) => ({
+              id: s.id as string,
+              workout_exercise_id: s.workout_exercise_id as string,
+              set_number: (s.set_number ?? 1) as number,
+              reps: (s.reps ?? 0) as number,
+              weight_kg: (s.weight_kg ?? 0) as number,
+              effort: (s.effort ?? undefined) as number | undefined,
+              is_completed: (s.is_completed ?? true) as boolean,
+              synced: true,
+            })))
+          }
+        }
+
+        if (remotePrs?.length) {
+          const existingIds = new Set(await db.personal_records.toCollection().primaryKeys())
+          const newPrs = remotePrs.filter((pr: Record<string, unknown>) => !existingIds.has(pr.id as string))
+          if (newPrs.length) {
+            await db.personal_records.bulkAdd(newPrs.map((pr: Record<string, unknown>) => ({
+              id: pr.id as string, exercise_id: pr.exercise_id as string,
+              record_type: pr.record_type as string, value: pr.value as number,
+              achieved_at: pr.achieved_at as string, workout_id: pr.workout_id as string, synced: true,
+            })))
+          }
+        }
+
+        if (remoteBm?.length) {
+          const existingIds = new Set(await db.body_measurements.toCollection().primaryKeys())
+          const newBm = remoteBm.filter((bm: Record<string, unknown>) => !existingIds.has(bm.id as string))
+          if (newBm.length) {
+            await db.body_measurements.bulkAdd(newBm.map((bm: Record<string, unknown>) => ({
+              id: bm.id as string, date: bm.date as string,
+              weight_kg: bm.weight_kg as number,
+              notes: (bm.notes ?? undefined) as string | undefined,
+              created_at: bm.created_at as string, synced: true,
+            })))
+          }
+        }
+
+        if (remoteRoutines?.length) {
+          const existingIds = new Set(await db.routines.toCollection().primaryKeys())
+          const newR = remoteRoutines.filter((r: Record<string, unknown>) => !existingIds.has(r.id as string))
+          if (newR.length) {
+            await db.routines.bulkAdd(newR.map((r: Record<string, unknown>) => ({
+              id: r.id as string, name: r.name as string,
+              notes: (r.notes ?? undefined) as string | undefined,
+              created_at: r.created_at as string,
+              updated_at: r.updated_at as string, synced: true,
+            })))
+          }
+        }
+
+        if (remoteRe?.length) {
+          const existingIds = new Set(await db.routine_exercises.toCollection().primaryKeys())
+          const newRe = remoteRe.filter((re: Record<string, unknown>) => !existingIds.has(re.id as string))
+          if (newRe.length) {
+            await db.routine_exercises.bulkAdd(newRe.map((re: Record<string, unknown>) => ({
+              id: re.id as string, routine_id: re.routine_id as string,
+              exercise_id: re.exercise_id as string, order: (re.order ?? 0) as number,
+              default_sets: (re.default_sets ?? 3) as number, synced: true,
+            })))
+          }
+        }
+      }
+    )
+
+    return true
+  } catch (err) {
+    console.error('Pull from Supabase failed:', err)
+    return false
   }
 }
 
@@ -65,10 +204,18 @@ export async function initializeExercises(): Promise<void> {
           synced: false,
         }))
       )
-      pushExercisesToSupabase().catch(() => {})
     }
     const raw = await db.exercises.toArray()
     _exerciseCache = new Map(raw.map((e) => [e.id, parseExercise(e)]))
+
+    // After exercises are cached, handle Supabase sync
+    const workoutCount = await db.workouts.count()
+    if (workoutCount === 0) {
+      // New device: pull data from Supabase before continuing
+      try { await pullFromSupabase() } catch { /* logged inside */ }
+    }
+    // Push unsynced exercises in background
+    pushExercisesToSupabase().catch(() => {})
   })()
 
   return _initPromise
@@ -187,10 +334,12 @@ export async function saveWorkout(activeWorkout: ActiveWorkout): Promise<string>
 // ─── Supabase Sync ───────────────────────────────────────────────────────────
 
 async function pushWorkoutToSupabase(workoutId: string): Promise<void> {
-  const { isSupabaseConfigured } = await import('@/lib/supabase/client')
-  if (!isSupabaseConfigured()) return
-  const { supabase } = await import('@/lib/supabase/client')
+  const supabase = await getSupabase()
+  if (!supabase) return
   const db = getDb()
+
+  // Ensure exercises exist in Supabase first (FK dependency)
+  await pushExercisesToSupabase()
 
   const workout = await db.workouts.get(workoutId)
   if (!workout) return
@@ -202,26 +351,28 @@ async function pushWorkoutToSupabase(workoutId: string): Promise<void> {
     photo_url: workout.photo_url, overall_effort: workout.overall_effort,
     created_at: workout.created_at,
   })
-  if (wErr) { console.error('Supabase workout sync error:', wErr); return }
+  if (wErr) { console.error('Supabase workout upsert error:', wErr); return }
 
   const weRows = await db.workout_exercises.where('workout_id').equals(workoutId).toArray()
   if (weRows.length) {
-    await supabase.from('workout_exercises').upsert(
+    const { error: weErr } = await supabase.from('workout_exercises').upsert(
       weRows.map((we) => ({ id: we.id, workout_id: we.workout_id, exercise_id: we.exercise_id, order: we.order }))
     )
+    if (weErr) { console.error('Supabase workout_exercises upsert error:', weErr); return }
   }
 
   const weIds = weRows.map((we) => we.id)
   if (weIds.length) {
     const sets = await db.workout_sets.where('workout_exercise_id').anyOf(weIds).toArray()
     if (sets.length) {
-      await supabase.from('sets').upsert(
+      const { error: sErr } = await supabase.from('sets').upsert(
         sets.map((s) => ({
           id: s.id, workout_exercise_id: s.workout_exercise_id,
           set_number: s.set_number, reps: s.reps, weight_kg: s.weight_kg,
           effort: s.effort, is_completed: s.is_completed,
         }))
       )
+      if (sErr) { console.error('Supabase sets upsert error:', sErr); return }
     }
   }
 
@@ -309,6 +460,45 @@ export async function updateWorkout(
   })
 
   pushWorkoutToSupabase(workoutId).catch(() => {})
+}
+
+// Push all unsynced workouts to Supabase
+export async function syncAllToSupabase(): Promise<{ pushed: number; pulled: number; errors: number }> {
+  const supabase = await getSupabase()
+  if (!supabase) return { pushed: 0, pulled: 0, errors: 0 }
+  const db = getDb()
+  let pushed = 0
+  let errors = 0
+
+  await pushExercisesToSupabase()
+
+  const unsyncedWorkouts = await db.workouts.filter((w) => !w.synced).toArray()
+  for (const w of unsyncedWorkouts) {
+    try {
+      await pushWorkoutToSupabase(w.id)
+      pushed++
+    } catch {
+      errors++
+    }
+  }
+
+  // Pull anything remote that we don't have locally
+  let pulled = 0
+  try {
+    const { data: remoteWorkouts } = await supabase.from('workouts').select('id')
+    if (remoteWorkouts) {
+      const localIds = new Set(await db.workouts.toCollection().primaryKeys())
+      const missing = remoteWorkouts.filter((w: { id: string }) => !localIds.has(w.id))
+      if (missing.length > 0) {
+        await pullFromSupabase()
+        pulled = missing.length
+      }
+    }
+  } catch {
+    errors++
+  }
+
+  return { pushed, pulled, errors }
 }
 
 export async function getWorkouts(): Promise<Workout[]> {
